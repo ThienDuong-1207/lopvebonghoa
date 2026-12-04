@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { requireAdmin } from '@/lib/auth/guards'
 import Topbar from '@/components/admin/Topbar'
 import { redirect } from 'next/navigation'
 import { Button } from '@/components/ui/button'
@@ -29,7 +30,7 @@ async function getAdminProfileId() {
 
 async function createPackage(formData: FormData) {
   'use server'
-  const supabase = createClient()
+  const { supabase } = await requireAdmin()
   const studentId = formData.get('student_id') as string
   if (!studentId) redirect('/admin/thanh-toan?error=missing_student')
 

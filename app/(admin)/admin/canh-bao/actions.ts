@@ -1,12 +1,10 @@
 'use server'
 
-import { createClient } from '@/lib/supabase/server'
+import { requireAdmin } from '@/lib/auth/guards'
 import { createAdminClient } from '@/lib/supabase/admin'
 
 export async function resolveAlert(alertId: string) {
-  const supabase = createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) throw new Error('Unauthorized')
+  await requireAdmin()
 
   const admin = createAdminClient()
   const { error } = await admin
@@ -18,9 +16,7 @@ export async function resolveAlert(alertId: string) {
 }
 
 export async function markZaloSent(alertId: string) {
-  const supabase = createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) throw new Error('Unauthorized')
+  await requireAdmin()
 
   const admin = createAdminClient()
   const { error } = await admin

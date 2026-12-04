@@ -1,41 +1,66 @@
 import { createClient } from '@/lib/supabase/server'
-import { createClient as createAdmin } from '@supabase/supabase-js'
+import { createAdminClient } from '@/lib/supabase/admin'
+import { ROLE_COOKIE } from '@/lib/auth/role-cookie'
+import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
 
 export async function GET(request: Request) {
   const { searchParams, origin } = new URL(request.url)
   const code = searchParams.get('code')
 
-  if (!code) {
-    return NextResponse.redirect(`${origin}/auth/unauthorized?reason=no_code`)
+  // Luôn bỏ cookie vai trò cũ: tránh dùng lại vai trò của người đăng nhập trước trên cùng máy
+  cookies().delete(ROLE_COOKIE)
+
+  const fail = (reason: string, detail?: string) => {
+    const url = new URL('/auth/unauthorized', origin)
+    url.searchParams.set('reason', reason)
+    if (detail) url.searchParams.set('detail', detail.slice(0, 200))
+    return NextResponse.redirect(url)
   }
+
+  // Google/Supabase trả lỗi về qua query (vd: access_denied, disallowed_useragent)
+  const oauthError = searchParams.get('error')
+  if (oauthError) {
+    const detail = searchParams.get('error_description') || oauthError
+    console.error('[auth/callback] OAuth error:', oauthError, detail)
+    return fail('oauth', detail)
+  }
+
+  if (!code) return fail('no_code')
 
   const supabase = createClient()
   const { error: sessionError } = await supabase.auth.exchangeCodeForSession(code)
 
   if (sessionError) {
-    return NextResponse.redirect(`${origin}/auth/unauthorized?reason=session`)
+    console.error('[auth/callback] exchangeCodeForSession:', sessionError.message)
+    return fail('session', sessionError.message)
   }
 
-  const { data: { user } } = await supabase.auth.getUser()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
 
-  if (!user?.email) {
-    return NextResponse.redirect(`${origin}/auth/unauthorized?reason=no_user`)
+  // Đã có phiên Supabase nhưng không được vào app → đăng xuất ngay, không để phiên treo
+  const deny = async (reason: string) => {
+    console.warn('[auth/callback] denied:', reason, user?.email)
+    await supabase.auth.signOut()
+    return fail(reason)
   }
 
-  const admin = createAdmin(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!
-  )
+  if (!user?.email) return deny('no_user')
 
-  // Bước 1: Tìm profile theo email (case-insensitive, chưa linked)
+  const admin = createAdminClient()
+
+  // Lần đăng nhập đầu: liên kết profile theo email (không phân biệt hoa thường)
   const { data: unlinkedProfile, error: findError } = await admin
     .from('profiles')
-    .select('id, role, is_active')
+    .select('id')
     .ilike('email', user.email)
     .is('auth_user_id', null)
     .eq('is_active', true)
     .maybeSingle()
+
+  if (findError) console.error('[auth/callback] find profile:', findError.message)
 
   if (unlinkedProfile) {
     const { error: updateError } = await admin
@@ -46,24 +71,22 @@ export async function GET(request: Request) {
         avatar_url: user.user_metadata?.avatar_url || null,
       })
       .eq('id', unlinkedProfile.id)
+    if (updateError) console.error('[auth/callback] link profile:', updateError.message)
   }
 
-  // Bước 3: Lấy profile đã linked (dù vừa link hay đã link từ trước)
   const { data: profile, error: profileError } = await admin
     .from('profiles')
     .select('role, is_active')
     .eq('auth_user_id', user.id)
     .maybeSingle()
 
-  if (!profile) {
-    return NextResponse.redirect(`${origin}/auth/unauthorized?reason=no_profile`)
-  }
-  if (!profile.is_active) {
-    return NextResponse.redirect(`${origin}/auth/unauthorized?reason=inactive`)
-  }
+  if (profileError) console.error('[auth/callback] load profile:', profileError.message)
+
+  if (!profile) return deny('no_profile')
+  if (!profile.is_active) return deny('inactive')
 
   if (profile.role === 'admin') return NextResponse.redirect(`${origin}/admin`)
   if (profile.role === 'staff') return NextResponse.redirect(`${origin}/staff`)
 
-  return NextResponse.redirect(`${origin}/auth/unauthorized?reason=unknown_role`)
+  return deny('unknown_role')
 }
