@@ -1,7 +1,8 @@
 export const dynamic = 'force-dynamic'
 
 import { createClient } from '@/lib/supabase/server'
-import { createClient as createAdmin } from '@supabase/supabase-js'
+import { createAdminClient } from '@/lib/supabase/admin'
+import { requireAdmin } from '@/lib/auth/guards'
 import Topbar from '@/components/admin/Topbar'
 import { redirect } from 'next/navigation'
 import { Button } from '@/components/ui/button'
@@ -12,7 +13,7 @@ import { formatDays } from '@/lib/types/database'
 
 async function createStaff(formData: FormData) {
   'use server'
-  const supabase = createClient()
+  const { supabase } = await requireAdmin()
   const email = (formData.get('email') as string).trim().toLowerCase()
   const { error } = await supabase.from('profiles').insert({
     email,
@@ -25,18 +26,33 @@ async function createStaff(formData: FormData) {
   redirect('/admin/staff?ok=1')
 }
 
-async function toggleStaff(id: string, isActive: boolean, authUserId: string | null) {
+// Chỉ nhận id: trạng thái và auth_user_id đọc lại từ DB, không tin dữ liệu gửi từ trình duyệt
+async function toggleStaff(id: string) {
   'use server'
-  const supabase = createClient()
-  await supabase.from('profiles').update({ is_active: !isActive }).eq('id', id)
+  const { supabase } = await requireAdmin()
 
-  // Khi khóa: thu hồi session ngay lập tức, không chờ cookie hết hạn
-  if (isActive && authUserId) {
-    const admin = createAdmin(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!
-    )
-    await admin.auth.admin.signOut(authUserId, 'global')
+  const { data: staff } = await supabase
+    .from('profiles')
+    .select('id, role, is_active, auth_user_id')
+    .eq('id', id)
+    .maybeSingle()
+  if (!staff || staff.role !== 'staff') redirect('/admin/staff?error=' + encodeURIComponent('Không tìm thấy trợ giảng'))
+
+  const lock = staff.is_active
+  const { error } = await supabase.from('profiles').update({ is_active: !lock }).eq('id', id)
+  if (error) redirect(`/admin/staff?error=${encodeURIComponent(error.message)}`)
+
+  // Khóa: cấm tài khoản ở Supabase Auth để không làm mới được phiên.
+  // Phiên đang mở hết hiệu lực khi cookie vai trò (5 phút) hoặc access token hết hạn.
+  if (staff.auth_user_id) {
+    const admin = createAdminClient()
+    const { error: banError } = await admin.auth.admin.updateUserById(staff.auth_user_id, {
+      ban_duration: lock ? '876000h' : 'none',
+    })
+    if (banError) {
+      console.error('[toggleStaff] ban/unban:', banError.message)
+      redirect(`/admin/staff?error=${encodeURIComponent('Đã đổi trạng thái nhưng chưa cập nhật được phiên đăng nhập: ' + banError.message)}`)
+    }
   }
 
   redirect('/admin/staff')
@@ -114,7 +130,7 @@ export default async function StaffManagePage({ searchParams }: Props) {
                           </Badge>
                         </td>
                         <td className="px-4 py-3">
-                          <form action={toggleStaff.bind(null, s.id, s.is_active, s.auth_user_id ?? null)}>
+                          <form action={toggleStaff.bind(null, s.id)}>
                             <button className="text-xs text-gray-400 hover:text-[#0D2545] dark:hover:text-[#C9A84C]">
                               {s.is_active ? 'Khóa' : 'Mở khóa'}
                             </button>

@@ -1,11 +1,15 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { updateSession } from '@/lib/supabase/middleware'
+import {
+  ROLE_COOKIE,
+  ROLE_COOKIE_MAX_AGE,
+  signRole,
+  verifyRole,
+  type AppRole,
+} from '@/lib/auth/role-cookie'
 
 const PUBLIC_ROUTES = ['/', '/gallery', '/about', '/dang-ky']
 const AUTH_ROUTES = ['/auth/login', '/auth/callback', '/auth/unauthorized', '/auth/signout']
-
-const ROLE_COOKIE = 'lvst_role'
-const ROLE_COOKIE_MAX_AGE = 3600 // 1 hour — RLS still enforces real permissions
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
@@ -20,44 +24,52 @@ export async function middleware(request: NextRequest) {
   const { supabaseResponse, user, supabase } = await updateSession(request)
 
   if (!user) {
-    return NextResponse.redirect(new URL('/auth/login', request.url))
+    const res = NextResponse.redirect(new URL('/auth/login', request.url))
+    res.cookies.delete(ROLE_COOKIE)
+    return res
   }
 
-  // Fast path: read role from cookie (avoids DB query on every request)
-  const cachedRole = request.cookies.get(ROLE_COOKIE)?.value as 'admin' | 'staff' | undefined
+  // Fast path: cookie vai trò đã ký, đúng user và còn hạn
+  let role: AppRole | null = await verifyRole(request.cookies.get(ROLE_COOKIE)?.value, user.id)
 
-  let role: 'admin' | 'staff'
-
-  if (cachedRole === 'admin' || cachedRole === 'staff') {
-    role = cachedRole
-  } else {
-    // Slow path: query DB and cache result in cookie
+  if (!role) {
+    // Slow path: đọc DB rồi lưu lại vào cookie đã ký
     const { data: profile } = await supabase
       .from('profiles')
       .select('role, is_active')
       .eq('auth_user_id', user.id)
-      .single()
+      .maybeSingle()
 
-    if (!profile || !profile.is_active) {
-      return NextResponse.redirect(new URL('/auth/unauthorized', request.url))
+    if (!profile || !profile.is_active || (profile.role !== 'admin' && profile.role !== 'staff')) {
+      const reason = !profile ? 'no_profile' : !profile.is_active ? 'inactive' : 'unknown_role'
+      await supabase.auth.signOut()
+      const res = NextResponse.redirect(new URL(`/auth/unauthorized?reason=${reason}`, request.url))
+      // Giữ cookie xóa phiên mà signOut() vừa đặt vào supabaseResponse
+      supabaseResponse.cookies.getAll().forEach((c) => res.cookies.set(c))
+      res.cookies.delete(ROLE_COOKIE)
+      return res
     }
 
-    role = profile.role as 'admin' | 'staff'
+    role = profile.role as AppRole
 
-    supabaseResponse.cookies.set(ROLE_COOKIE, role, {
+    supabaseResponse.cookies.set(ROLE_COOKIE, await signRole(user.id, role), {
       httpOnly: true,
-      sameSite: 'strict',
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
       maxAge: ROLE_COOKIE_MAX_AGE,
       path: '/',
     })
   }
 
-  if (pathname.startsWith('/admin') && role !== 'admin') {
-    return NextResponse.redirect(new URL('/staff', request.url))
+  // Redirect nhưng vẫn mang theo cookie phiên (token vừa refresh) và cookie vai trò
+  const redirectTo = (path: string) => {
+    const res = NextResponse.redirect(new URL(path, request.url))
+    supabaseResponse.cookies.getAll().forEach((c) => res.cookies.set(c))
+    return res
   }
-  if (pathname.startsWith('/staff') && role !== 'staff') {
-    return NextResponse.redirect(new URL('/admin', request.url))
-  }
+
+  if (pathname.startsWith('/admin') && role !== 'admin') return redirectTo('/staff')
+  if (pathname.startsWith('/staff') && role !== 'staff') return redirectTo('/admin')
 
   return supabaseResponse
 }
